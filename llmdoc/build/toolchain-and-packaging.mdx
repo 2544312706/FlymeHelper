@@ -1,5 +1,5 @@
 ---
-description: "FlymeHelper 构建与打包参考契约：AGP 9.x Built-in Kotlin 插件约束、compileSdk 37 与 buildToolsVersion 37.0.0（libxposed:service 102.0.0 外部依赖约束）、libxposed-api compileOnly 分离、META-INF/xposed/* 资源合并、R8 adaptresourcefilecontents java_init.list 与 DexKit JNI 保留规则、arm64-v8a 与 useLegacyPackaging=false 打包不变量。"
+description: "FlymeHelper 构建、正式签名与发版参考契约：AGP 9.x Built-in Kotlin、compileSdk 37 / buildToolsVersion 37.0.0（libxposed:service 102.0.0 约束）、libxposed-api compileOnly、META-INF/xposed/* 合并、R8 adaptresourcefilecontents java_init.list 与 DexKit JNI 保留、arm64-v8a / useLegacyPackaging=false；Release 正式签名（SIGNING_* / keystore.properties 优先级与回退 debug、PKCS12 keyPassword 与 storePassword 口令一致）及 GitHub Actions release.yml（预装 sdkmanager 规避 setup-android、apksigner 防 Android Debug 门禁、v* tag 自动发版与 --clobber 覆盖）。"
 kind: reference
 code:
   paths:
@@ -8,17 +8,18 @@ code:
     - gradle/libs.versions.toml
     - gradle.properties
     - app/proguard-rules.pro
+    - .github/workflows/release.yml
 relations:
   related:
     - execution-model.mdx
     - dexkit/obfuscation-cache.mdx
 ---
 
-# 构建工具链、打包与 R8 契约
+# 构建工具链、打包与正式发布契约
 
 ## 范围与权威源
 
-本文档记录维护与打包 FlymeHelper 时不可破坏的工具链兼容性约束、Xposed 依赖边界、APK 打包不变量及 R8 规则。具体依赖版本号以 `gradle/libs.versions.toml` 与 `app/build.gradle.kts` 为实时权威源，本文仅保留改动会引发编译失败或运行时崩溃的硬约束。
+本文档记录维护、签名与发布 FlymeHelper 时不可破坏的工具链兼容性约束、Xposed 依赖边界、APK 打包不变量、R8 规则及 GitHub Actions 发布契约。具体依赖版本号与步骤细节以 `gradle/libs.versions.toml`、`app/build.gradle.kts` 及 `.github/workflows/release.yml` 为实时权威源，本文仅保留改动会引发编译失败、私钥解密失败、误发调试包或运行时崩溃的硬约束。
 
 ## 工具链与 SDK 兼容规则
 
@@ -44,15 +45,30 @@ Release 构建启用 `isMinifyEnabled = true` 与 `isShrinkResources = true`，�
 2. **DexKit JNI 完整保留：**
    `-keep class org.luckypray.dexkit.** { *; }` 不可弱化，防止 R8 裁剪或重命名被 `libdexkit.so` 通过 JNI 反射回调的 Java 类与方法签名。
 
-## 过渡性发布配置风险
+## 正式签名与 GitHub Actions 发布契约
 
-以下两项为当前开发阶段过渡配置，**正式公开发版接入独立 Release 签名 keystore 与 CI 静态检查后必须退役**：
+正式 Release 签名现已接入，原“Release 强制复用 `debug` 签名”的过渡配置已退役。本地与 CI 签名由 `app/build.gradle.kts` 与 `.github/workflows/release.yml` 共同构成闭环：
 
-- `buildTypes.release` 当前将 `signingConfig` 指向 `signingConfigs.getByName("debug")`，不可直接用于公开渠道签名发布。
-- `lint` 当前配置 `abortOnError = false` 与 `checkReleaseBuilds = false`，不会阻断 Release 打包；合入高风险改动前应显式审查代码而非依赖构建失败拦截。
+### 1. 签名配置优先级与路径约束（`app/build.gradle.kts`）
+
+- **逐字段优先级与静默回退：** 4 项签名参数按 **环境变量**（`SIGNING_STORE_FILE`、`SIGNING_STORE_PASSWORD`、`SIGNING_KEY_ALIAS`、`SIGNING_KEY_PASSWORD`） **>** 仓库根目录 `keystore.properties`（`storeFile`、`storePassword`、`keyAlias`、`keyPassword`）解析。仅当 4 项全部非空白时启用 `signingConfigs["release"]`（开启 V1 + V2 + V3 签名）；任一项缺失或为空白时**自动回退 `debug` 签名**以兼容无密钥的外部贡献者本地构建。注意 `System.getenv(...) ?: ...` 遇到存在但为空字符串的环境变量时不会回退读取 `keystore.properties`，而是直接触发回退 `debug`。
+- **相对路径基准差异与凭据隔离：** `keystore.properties` 通过 `rootProject.file` 从仓库根目录加载，而 `storeFile` 通过 `app` 模块的 `file(...)` 解析；本地配置 `storeFile` 时必须填写**绝对路径或相对 `app/` 模块目录的路径**，不可误写相对仓库根目录的路径。`keystore.properties`、`*.keystore`、`*.jks` 已由 `.gitignore` 排除，严禁提交入库。
+- **PKCS12 口令一致不变量（外部 JDK 约束）：** 现代 JDK（含本项目 JDK 21）`keytool` 默认创建 **PKCS12** 格式密钥库（即使后缀为 `.jks`），不支持独立私钥口令且会忽略不同的 `-keypass`。**`keyPassword`（`SIGNING_KEY_PASSWORD`）必须与 `storePassword`（`SIGNING_STORE_PASSWORD`）完全一致**；若两者不同，Gradle `packageRelease` 阶段解密私钥会直接失败。
+
+### 2. GitHub Actions 自动发版契约与避坑（`.github/workflows/release.yml`）
+
+- **预装 `sdkmanager` 安装 SDK 37.0（外部平台约束）：** 在 `ubuntu-latest` 上**禁止使用 `android-actions/setup-android@v3`**（其内部拉取 Google 已下架旧版 `tools` 包会失败）。工作流必须调用 runner 预装的 `$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager`（不可执行时通过 `find ... | sort -V | tail -n 1` 兜底）接受许可并安装 `platforms;android-37.0` 与 `build-tools;37.0.0`；升级 `app/build.gradle.kts` 的 `compileSdk` / `buildToolsVersion` 时须同步更新此处及下方 `apksigner` 路径。
+- **密钥解码与清理防泄露：** 构建前校验 `SIGNING_KEYSTORE_BASE64` 非空（fail-fast），仅解码至 `${{ runner.temp }}/release.jks` 而不写入仓库工作区，并通过 `if: always()` 步骤强制删除临时密钥库。
+- **`apksigner` 防误发调试包门禁：** 因 `app/build.gradle.kts` 缺参时静默回退 `debug` 签名，构建完成后必须执行 `$ANDROID_HOME/build-tools/37.0.0/apksigner verify --print-certs` 并拒绝任何包含 `Android Debug` 的证书输出，阻断因 Secret 漏配或为空导致的调试包外泄。
+- **触发边界、产物命名与同 Tag 覆盖：** `push.tags: v*` 与 `workflow_dispatch` 均会构建、验签并上传 Workflow Artifact（tag 构建命名为 `FlymeHelper-<tag>-arm64.apk`，非 tag 手动触发为 `FlymeHelper-ci-<short-sha>-arm64.apk`）；但**仅 `refs/tags/v*` 触发才会发布 GitHub Release**（`workflow_dispatch` 可安全用于发版前试跑验签）。若目标 tag 的 Release 已存在，工作流自动执行 `gh release upload "$TAG" ... --clobber` 覆盖同名 APK 附件而不报错中断；否则附带产物/体积/SHA-256 摘要与 `--generate-notes` 创建新 Release。
+
+## 留存构建配置风险
+
+- `lint`（`app/build.gradle.kts` `android.lint`）仍配置 `abortOnError = false` 与 `checkReleaseBuilds = false`，不会阻断本地或 CI Release 打包；合入高风险改动前仍须人工审查，待后续接入独立 CI 静态检查门禁后退役。
 
 ## 规范源码锚点
 
 - `build.gradle.kts` / `gradle.properties` / `gradle/libs.versions.toml`
-- `app/build.gradle.kts`
+- `app/build.gradle.kts` (`android.signingConfigs`, `android.buildTypes.release`, `android.lint`)
 - `app/proguard-rules.pro`
+- `.github/workflows/release.yml` (`jobs.build-release`)
