@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Flyme 助手</string>
+    <string name="module_description">面向 Flyme 12+ 与现代 LSPosed (API 101/102) 的系统定制增强模块</string>
+</resources>
