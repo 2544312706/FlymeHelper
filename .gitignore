@@ -1,6 +1,7 @@
 .gradle/
-build/
+/build/
 app/build/
+.llmdoc-tmp/
 .idea/
 *.iml
 local.properties
