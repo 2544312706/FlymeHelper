@@ -33,7 +33,7 @@
    - Flyme 天气（`54.3.60`）：开屏、资讯流、首页预测卡片与详情页广告屏蔽（安全处理 `CountDownLatch` 防卡顿）
    - 个性化主题中心（`12.5.0`）：仅屏蔽开屏、插屏与信息流广告
 
-## 本地构建
+## 本地构建与正式签名
 
 环境要求：JDK 21、Android SDK (`platforms;android-37.0`, `build-tools;37.0.0`)。
 
@@ -42,3 +42,6 @@
 ```
 
 产物输出：`app/build/outputs/apk/release/app-release.apk`
+
+- **本地正式签名**：在仓库根目录创建未跟踪的 `keystore.properties`（已被 `.gitignore` 排除），配置 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`；未配置时自动回退至 `debug` 签名以便本地调试。
+- **GitHub Actions 自动发版**：推送 `v*` 标签（如 `git tag v1.0.3 && git push --tags`）即可通过 [.github/workflows/release.yml](.github/workflows/release.yml) 使用仓库 Secrets 中的正式密钥自动编译、校验签名并发布 GitHub Release。
