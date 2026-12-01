@@ -1,0 +1,58 @@
+---
+description: "Flyme 13 桌面 (com.meizu.flyme.launcher) 定制架构与不变量：BubbleTextView mDisplay==0 标签隐藏并短路 BluePointHandler/PushInfoHandler Canvas 自绘绕过、InvariantDeviceProfile 网格覆写联动 FlymeDeviceProfile 行高动态缩放防 numRows>6 负边距、AppFilter + FlymeLoaderTask 不删库无损隐藏 + FlymeApiWrapper 防自动回添三点闭环。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/java/io/github/flymehelper/xposed/hooks/LauncherHook.kt
+    - app/src/main/java/io/github/flymehelper/ui/screens/SystemAndLauncherScreen.kt
+relations:
+  requires:
+    - execution-model.mdx
+  related:
+    - control-ui/privilege-and-entry.mdx
+---
+
+# Flyme 13 桌面定制架构与不变量
+
+## 范围与所有权边界
+
+本文档覆盖 `com.meizu.flyme.launcher`（Flyme 13 桌面）的三项定制能力——图标标签隐藏、网格布局覆写与无损应用隐藏，以及 `SystemAndLauncherScreen` 中桌面配置与隐藏列表管理 UI。修改网格布局或隐藏应用列表属于初始化期生效能力，需重启桌面进程（可借助首页可选 Root 按钮或手动强停）生效。
+
+> 边界提示：`SystemAndLauncherScreen` 底部附带的原生安装器与系统更新开关仅为布尔键值透传，其 Hook 契约归属 `system-services/package-installer.mdx` 与 `system-services/system-update.mdx`。
+
+## 图标标签隐藏三点防绕过不变量
+
+仅拦截 `BubbleTextView` 无法在 Flyme 13 桌面完全隐藏文字，必须同时守住以下三条约束：
+
+1. **限定桌面工作区（`mDisplay == 0`）：** Hook `com.android.launcher3.BubbleTextView#setTextAlpha(float)` 时，必须读取 `mDisplay` 并仅在等于 `0`（`DISPLAY_WORKSPACE`）时将透明度强制改为 `0.0f`。禁止无条件置零，否则会抹除全部应用抽屉、全局搜索与小部件选择器中的名称。
+2. **拦截新装蓝点 Canvas 自绘绕过：** Flyme 13 对新安装应用的蓝点标题采用自定义 Canvas 绘制，绕过 `TextView#setText` 与 `mTextAlpha`。必须同步 Hook `BluePointHandler#shouldDrawBluePoint` 返回 `false`。
+3. **拦截推送角标 Canvas 自绘绕过：** 同理，推送信息标题也会绕过标准文本透明度，必须同步 Hook `PushInfoHandler#shouldDrawPushInfo` 返回 `false`。
+
+## 网格布局覆写与高行数防负边距机制
+
+1. **注入时机与四字段同步：** 在 `InvariantDeviceProfile#applyPartnerDeviceProfileOverrides(Context, DisplayMetrics)` 执行完毕之后、`DeviceProfile` 实例构建之前，同步覆写 `numColumns`、`numRows`、`numAllAppsColumns`、`numDatabaseAllAppsColumns`。`parseGrid` 严格限制范围在 `cols in 3..8` 且 `rows in 4..10`，非法或空配置保持系统默认。
+2. **高行数动态缩高不变量（防负 `edgeMarginPx`）：** Flyme 13 的 `FlymeDeviceProfile` 对工作区单格高度使用硬编码/固定策略；当 `numRows > 6`（如 `5×7`）时，总格高超出屏幕可用高度会导致 `edgeMarginPx` 计算为负值并出现图标裁切或越界。因此必须联动 Hook `FlymeDeviceProfile#getWorkspaceGridCellHeight`：
+   - 仅当 `inv.numRows > 6` 时介入；
+   - 按 `heightPx - topInset - hotseatBottom - indicatorHeight - (heightPx * 0.14f)` 计算可用高度（保底不低于 `numRows * 80`）；
+   - 取 `min(origHeight, available / numRows)`，确保只做防溢出收缩，不反向拉大系统原格高。
+
+## 无损不删库隐藏应用三点闭环
+
+桌面应用隐藏的设计原则是**纯加载期过滤、零数据库破坏**，取消隐藏后图标与文件夹排布可原位恢复，由三个互补切点构成闭环：
+
+1. **抽屉与小部件选择器过滤：** Hook `AppFilter#shouldShowApp(ComponentName)`，命中 `LAUNCHER_HIDDEN_APPS` 集合即返回 `false`。
+2. **桌面/文件夹/底栏/桌面小部件无损拦截：** Hook `FlymeLoaderTask#onInterceptProcessItem(LoaderCursor)`，按游标字段 `itemType` 提取包名：
+   - `0` / `1` / `6`（应用、快捷方式、深层快捷方式）：调用 `parseIntent()` 读取 `component.packageName` 或 `package`；
+   - `4` / `5`（桌面小部件）：调用 `getAppWidgetProvider()` 并用 `ComponentName.unflattenFromString` 提取包名。
+   命中隐藏集合时直接返回 `true` 跳过加载，**绝不删除桌面数据库对应行**。
+3. **防止单层模式或更新后自动回添：** Hook `FlymeApiWrapper#getIconIsHidden(ApplicationInfo)` 对隐藏包名返回 `true`，阻止 Flyme 在单层桌面模式或应用升级重扫描时把已隐藏图标重新补回桌面。
+
+## UI 契约与已知注释偏差
+
+- `SystemAndLauncherScreen` 依赖 `QUERY_ALL_PACKAGES` 权限查询 `ACTION_MAIN + CATEGORY_LAUNCHER` 枚举可启动应用列表。
+- 当前 UI 提供的网格预设为跟随系统、`4x5`、`5x5`、`5x6`、`5x7`、`6x6`；`PrefsKeys.LAUNCHER_GRID_OVERRIDE` 行尾旧注释仍提及 `"6x5"`，以 UI 选项及 `LauncherHook#parseGrid` 校验规则为准。
+
+## 规范源码锚点
+
+- `app/src/main/java/io/github/flymehelper/xposed/hooks/LauncherHook.kt` (`LauncherHook`, `hookHideIconLabel`, `hookGridOverride`, `hookHideApps`)
+- `app/src/main/java/io/github/flymehelper/ui/screens/SystemAndLauncherScreen.kt` (`SystemAndLauncherScreen`)

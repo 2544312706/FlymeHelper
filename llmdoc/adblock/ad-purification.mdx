@@ -1,0 +1,48 @@
+---
+description: "跨 App 魅族广告屏蔽与主题中心净化架构：魅族原生/聚合广告底座 is18Device 返回 true 触发合法错误回调（禁置空 reqSlotConfig 与底座 AdManager#init）、WebView mzAd 桥接清除、Browser SearchResultAdManager 与 RxJava Observable.just 空流、Weather NewsFullManager CountDownLatch#countDown 防 4s 卡死、CustomizeCenter 主题中心仅去广告绝不触碰付费主题字体授权红线。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/java/io/github/flymehelper/xposed/hooks/AdBlockHook.kt
+    - app/src/main/java/io/github/flymehelper/xposed/hooks/ThemeCenterHook.kt
+relations:
+  requires:
+    - execution-model.mdx
+    - dexkit/obfuscation-cache.mdx
+---
+
+# 跨 App 魅族广告净化与主题中心合规边界
+
+## 范围与开关组合语义
+
+本文档覆盖 `com.android.browser`（Flyme 浏览器）、`com.meizu.flyme.weather`（Flyme 天气）与 `com.meizu.customizecenter`（个性化主题中心）三个宿主的广告净化架构。三者共享 `AdBlockHook.Companion` 提供的魅族双广告底座与 WebView 桥接清理能力，且遵循统一的开关组合逻辑：任一宿主的净化条件均为 `ENABLE_GLOBAL_AD_BLOCK || ENABLE_<APP>_AD_BLOCK`。
+
+## 跨 App 魅族双广告底座契约（`AdBlockHook.Companion`）
+
+1. **通过 `is18Device -> true` 走合法免广告分支：** `putCommonMeizuAdMethods` 使用 DexKit 定位魅族原生广告底座 `DeviceUtils#is18Device`（声明类含 `"ro.meizu.product.model"`）与聚合广告 SDK `is18Device`（含 `"ro.vendor.meizu.carrier.model"`），`applyCommonMeizuAdHooks` 将两者均 Hook 返回 `true`。借用魅族 18 系列内建无广告机型判断，聚合 SDK 会**主动触发合法 `onError` / 免加载回调**。
+   - **禁止的粗暴手段：** 严禁粗暴置空聚合 SDK 的 `reqSlotConfig` 或盲目短路底座 `AdManager#init`，否则会导致请求回调永久挂起、开屏白屏等待或下游初始化 NPE。
+2. **非混淆 WebView 与流式广告视图清理：**
+   - `com.meizu.advertise.api.SimpleJsAdBridge(Context, WebView)` 构造后反射读取 `mWebView` 并调用 `removeJavascriptInterface("mzAd")`；
+   - `com.meizu.advertise.api.JsAdBridge` 的 `mzAdCall` 与 `call` 直接返回 `null`；
+   - `com.meizu.advertise.api.AdView#load` 拦截时必须返回 **`chain.thisObject`**（不可返回 `null`），以维持调用方的链式调用不发生 NPE。
+
+## Flyme 浏览器净化（`browser_ad_v2`）
+
+- 除公共底座外，定位并拦截 `BrowserUtils#isMeiZu18 -> true` 与 `SplashAdManager#g(Intent) -> false`。
+- **`SearchResultAdManager` 外部类定位约定：** 必须先用外部类特征字符串 `"SearchResultAdManager"`、`"updateResult searchUrl:"` 查出宿主类，再在该类内分别查找 `(String, String) -> void` 请求方法（返回 `null`）与 `isSearchResultOk() -> boolean`（返回 `false`）。
+- **资讯流 RxJava 空流保护：** `NewsAdManagerImpl` 缓存方法返回 `Collections.emptyList()`；返回 RxJava `Observable` 的异步方法必须反射调用 `io.reactivex.Observable.just(Collections.emptyList())`，**严禁返回 `null`**，否则 RxJava 订阅链会直接崩溃。
+
+## Flyme 天气净化（`weather_ad_v1`）与并发红线
+
+- **白名单式特性关闭：** 除 `weatherIsMz18`/`highDeviceSp` 返回 `true` 及拦截 `AdHelper`、`canLoadAd`、`SplashAdActivity` 静态启动器与 `WeatherInfoRepository` 预测文章外，`WeatherFeatureManager` 拦截仅对 9 个广告/资讯枚举值（`AD`、`SHOW_SPLASH`、`DETAIL_AD`、`NEWS_LITE`、`NEWS_SDK`、`DETAIL_NEWS`、`HOME_FORECAST`、`PUSH_AD`、`PERSONALIZATION`）返回 `false`，避免误杀天气核心功能。
+- **关键并发红线（`CountDownLatch` 防 4s 卡死）：** 拦截 `NewsFullManager` 的 `doFetchMeizuAdData`（`nfmMeizuAd`，`arg[3]` 为 `CountDownLatch`）与 `fetchAdData`（`nfmFetchAd`，`arg[1]` 为 `CountDownLatch`）时，**返回 `null` 之前必须对对应参数调用 `countDown()`**。遗漏 `countDown()` 会导致主流程 `await` 同步卡死约 4 秒。其余资讯抓取方法返回 `false`，缓存读取返回空 `ArrayList`。
+
+## 个性化主题中心净化（`customizecenter_ad_v1`）与合规红线
+
+- `ThemeCenterHook` 复用 `AdBlockHook.Companion` 公共底座，并经 DexKit 定位应用层 `MyAdManager` 的 `initAdSdk`、原生广告（`"ad_request_event"`）及通过调用特征 `AdMediationManager#feedAdLoader` / `interactionAdLoader` 匹配的信息流与插屏方法，全部置空拦截；同时在 `StartAppAdActivity#onCreate` 后 `finish()` 跳过开屏广告，并拦截非混淆 `com.meizu.net.lockscreenlibrary.manager.utilshelper.MyAdManager`（`initAd`/`getAdData`/`getAdDataFromNet`）。
+- **不可逾越的合规红线：** `ThemeCenterHook` **严格限定仅屏蔽开屏、插屏、信息流与聚合广告**，严禁 Hook 付费主题、字体、壁纸的授权验证、购买状态或试用限制逻辑。
+
+## 规范源码锚点
+
+- `app/src/main/java/io/github/flymehelper/xposed/hooks/AdBlockHook.kt` (`AdBlockHook`, `AdBlockHook.Companion`)
+- `app/src/main/java/io/github/flymehelper/xposed/hooks/ThemeCenterHook.kt` (`ThemeCenterHook`)

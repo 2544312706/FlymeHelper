@@ -1,0 +1,58 @@
+---
+description: "FlymeHelper 构建与打包参考契约：AGP 9.x Built-in Kotlin 插件约束、compileSdk 37 与 buildToolsVersion 37.0.0（libxposed:service 102.0.0 外部依赖约束）、libxposed-api compileOnly 分离、META-INF/xposed/* 资源合并、R8 adaptresourcefilecontents java_init.list 与 DexKit JNI 保留规则、arm64-v8a 与 useLegacyPackaging=false 打包不变量。"
+kind: reference
+code:
+  paths:
+    - build.gradle.kts
+    - app/build.gradle.kts
+    - gradle/libs.versions.toml
+    - gradle.properties
+    - app/proguard-rules.pro
+relations:
+  related:
+    - execution-model.mdx
+    - dexkit/obfuscation-cache.mdx
+---
+
+# 构建工具链、打包与 R8 契约
+
+## 范围与权威源
+
+本文档记录维护与打包 FlymeHelper 时不可破坏的工具链兼容性约束、Xposed 依赖边界、APK 打包不变量及 R8 规则。具体依赖版本号以 `gradle/libs.versions.toml` 与 `app/build.gradle.kts` 为实时权威源，本文仅保留改动会引发编译失败或运行时崩溃的硬约束。
+
+## 工具链与 SDK 兼容规则
+
+| 约束维度 | 生效规则 | 变更后果与原因 |
+|---|---|---|
+| AGP 9.x Built-in Kotlin | 仅应用 `android.application` 与 `kotlin.compose`，**禁止添加 `org.jetbrains.kotlin.android` 插件** | AGP 9.x 已内置 Kotlin 支持，重复引入旧 Kotlin Android 插件会导致插件冲突或构建报错 |
+| JDK 与字节码目标 | `JavaVersion.VERSION_21` | 与 AGP 9.x 工具链对齐，降级会触发编译不兼容 |
+| SDK 与 Build Tools | `compileSdk = 37`、`buildToolsVersion = "37.0.0"`、`targetSdk = 36`、`minSdk = 33` | 保持 `compileSdk = 37` 为外部依赖约束（配合 `io.github.libxposed:service:102.0.0` AAR metadata 的 `minCompileSdk` 要求）；`minSdk = 33` 面向现代 Android 13+/Flyme 12 机型 |
+| Gradle 配置缓存 | `org.gradle.configuration-cache=false`（启用 `parallel`、`caching`、`nonTransitiveRClass`） | 显式关闭配置缓存以规避插件兼容问题；开启前须实测全量 Release 构建 |
+
+## 依赖作用域与 APK 打包不变量
+
+- **Xposed API 编译/运行期隔离：** `io.github.libxposed:api` 必须声明为 `compileOnly`，由宿主 LSPosed 框架在运行期注入真实实现；误改为 `implementation` 会将 API stub 打入 APK 导致类冲突。`io.github.libxposed:service` 与 `org.luckypray:dexkit` 为 `implementation`，随模块 APK 分发。
+- **`META-INF/xposed/*` 资源合并：** `packaging.resources.merges += "META-INF/xposed/*"` 不可移除。模块自身资源与 `libxposed:service` AAR 均可能携带该路径下文件，缺少 merge 规则会在打包期发生资源冲突或丢失 `module.prop`/`java_init.list`/`scope.list`。
+- **原生库 ABI 与内联页对齐：** `ndk.abiFilters` 仅保留 `arm64-v8a`，并设置 `packaging.jniLibs.useLegacyPackaging = false`。此组合面向纯 64 位 Flyme 12 设备，既缩减 `libdexkit.so` 体积，又以未压缩页对齐方式内联打包；改动 `useLegacyPackaging` 或 ABI 列表时须同步验证 `dexkit/obfuscation-cache.mdx` 中的双路径 `.so` 加载行为。
+
+## R8 / ProGuard 不可删规则
+
+Release 构建启用 `isMinifyEnabled = true` 与 `isShrinkResources = true`，以下两条规则构成运行期强约束：
+
+1. **模块入口混淆与资源重写成对约束：**
+   `-adaptresourcefilecontents META-INF/xposed/java_init.list` 必须与 `-keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule { public <init>(); }` 成对保留。允许 R8 优化/混淆 `FlymeHelperModule` 类名并同步改写 `java_init.list` 中的全限定类名；若删除任一条，LSPosed 会因找不到入口类或无参构造器而静默无法加载模块。
+2. **DexKit JNI 完整保留：**
+   `-keep class org.luckypray.dexkit.** { *; }` 不可弱化，防止 R8 裁剪或重命名被 `libdexkit.so` 通过 JNI 反射回调的 Java 类与方法签名。
+
+## 过渡性发布配置风险
+
+以下两项为当前开发阶段过渡配置，**正式公开发版接入独立 Release 签名 keystore 与 CI 静态检查后必须退役**：
+
+- `buildTypes.release` 当前将 `signingConfig` 指向 `signingConfigs.getByName("debug")`，不可直接用于公开渠道签名发布。
+- `lint` 当前配置 `abortOnError = false` 与 `checkReleaseBuilds = false`，不会阻断 Release 打包；合入高风险改动前应显式审查代码而非依赖构建失败拦截。
+
+## 规范源码锚点
+
+- `build.gradle.kts` / `gradle.properties` / `gradle/libs.versions.toml`
+- `app/build.gradle.kts`
+- `app/proguard-rules.pro`

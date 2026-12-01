@@ -1,0 +1,50 @@
+---
+description: "Flyme 12.7 (Android 16) SystemUI 定制边界与 Hook 不变量：剔除原生自带开关红线、StatusBarIconControllerImpl 新包路径与双卡 setNewMobileIconSubIds 过滤、CollapsedStatusBarFragment 通知图标防锁屏反弹 WeakReference 引用比对、Clock 继承系统 mShowSeconds、ChargeAnimationController 保留拔线亮屏 updateBatteryState、EdgeBackGestureHandler 动态反射 mBackCallback 抑双震及 FlymeBatteryMeterView 替代资源 Hook。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/java/io/github/flymehelper/xposed/hooks/SystemUiHook.kt
+    - app/src/main/java/io/github/flymehelper/ui/screens/SystemUiScreen.kt
+relations:
+  requires:
+    - execution-model.mdx
+  related:
+    - control-ui/privilege-and-entry.mdx
+---
+
+# Flyme 12.7 SystemUI 定制边界与 Hook 不变量
+
+## 范围与 Flyme 12.7 原生剔除红线
+
+本文档约束 `com.android.systemui` 的全部 9 项定制能力及配套控制页校验边界。
+
+- **原生功能剔除边界：** Flyme 12.7 系统设置「状态栏与通知」已原生提供**闹钟、HD、无卡、震动、实时网速**开关。本模块严禁将这些项重新加回 UI 或 `SystemUiHook`，避免与系统原生状态同步打架。
+
+## 状态栏图标、双卡与通知区不变量
+
+1. **图标隐藏三层协同与 Root 双通道差异：**
+   - **主路径（Android 16 新包）：** Hook `com.android.systemui.statusbar.phone.ui.StatusBarIconControllerImpl#setIconVisibility(String, boolean)`（注意 Android 16 引入的 `.phone.ui.` 包段），按槽位名将 `visible` 覆写为 `false`（Wi-Fi 同时覆盖 `"wifi"` 与 `"dual_wifi"`）。
+   - **流量监控补点：** 额外 Hook `PhoneStatusBarPolicy#onDataSaverChanged(boolean)` 强制传 `false`。
+   - **描述兜底补点：** Hook `StatusBarIconView#set(StatusBarIcon)`，读取 `contentDescription` 匹配 USB 调试、流量、热点、VPN 文案后将图标字段 `visible` 置 `false`。
+   - **与可选 Root 的通道差异：** `SystemUiScreen` 仅在蓝牙、定位、热点、VPN、Wi-Fi、时钟、电池 7 个开关变更时异步调用 `RootShell.syncIconBlacklist` 辅助刷新（其隐含覆写副作用见 `control-ui/privilege-and-entry.mdx`）；USB 调试、流量监控、双卡信号与通知图标完全依赖 Xposed Hook。
+2. **双卡独立过滤不变量：** 拦截 `StatusBarIconControllerImpl#setNewMobileIconSubIds(List)`，逐个通过 `SubscriptionManager.getSlotIndex(subId)` 识别卡槽 `0`（SIM 1）或 `1`（SIM 2）精准剔除，不可按列表下标直接删减，以免单卡或插槽重排时误隐另一张卡。
+3. **通知应用图标防锁屏反弹不变量：** 仅拦截 `CollapsedStatusBarFragment#showNotificationIconArea` 会在锁屏切回桌面时被系统重新置 `VISIBLE` 反弹。正确实现分两步：
+   - 在 `initNotificationIconArea` 后用 `WeakReference<View>` 记录状态栏通知容器 `mNotificationIconAreaInner`，按其运行时类名去重（`hookedNotifContainerClasses`）Hook `setVisibility(int)`；
+   - 拦截 `setVisibility` 时**必须使用引用相等（`visChain.thisObject === statusBarNotifAreaRef?.get()`）**判断，仅对状态栏实例强制改写为 `View.GONE`，绝不可按类全局拦截，否则会误伤锁屏与下拉通知栏共享的同类 `NotificationIconContainer`。
+
+## 状态栏时钟优先级与秒数继承
+
+- **两层优先级：** `CLOCK_CUSTOM_FORMAT`（自定义 `SimpleDateFormat`）优先级高于快捷组合开关。自定义格式在 UI 侧做语法校验，在 Hook 侧用 `runCatching` 兜底，非法格式静默回退原始文本。
+- **继承系统原生秒数不变量：** 快捷组合模式下，通过反射读取 `Clock#mShowSeconds` 计算 `showSec || sysShowSeconds`。即使模块内「显示秒数」未开，只要系统本身已开启显示秒数，开启星期/时段等附加项也不会覆盖丢掉系统秒数。
+- **强制秒级刷新：** 当开启模块秒数开关或自定义格式包含 `'s'` 时，必须在 `Clock#updateShowSeconds` 与 `onAttachedToWindow` 将 `mShowSeconds` 置 `true`（并在 attach 后再调一次 `updateShowSeconds`）以激活每秒定时刷新；UI 侧同步触发 `RootShell.syncClockSeconds` 保持系统设置一致。
+
+## 系统提示与交互的无资源 Hook 方案
+
+- **充电动画禁用与拔线亮屏红线：** 拦截 `ChargeAnimationController` 的 `loadCharingView`（**注意原厂拼写为 `Charing` 而非 `Charging`**）、`startWireAnimation`、`forcePlayAnimation` 直接返回 `null`，并在构造器后将 `mStartAnimation` 替换为空 `Runnable`。**严禁拦截 `updateBatteryState`**，否则会破坏拔线亮屏及电池状态更新链路。
+- **侧滑返回震动抑制双震不变量：** 不硬编码匿名内部类序号，而是在 `EdgeBackGestureHandler` 构造器后反射读取 `mBackCallback` 实际运行时类并去重（`hookedBackCallbackClasses`）Hook `triggerBack`。当配置时长处于 `1..200ms` 且外部类 `this$0.mInterceptBack == false` 时，**先将 `this$0.mEdgeBackVibrateFeedBack` 置 `false` 屏蔽原生震动**，再经 `mVibrator` 触发 `VibrationEffect.createOneShot`，最后放行 `chain.proceed()` 执行返回，彻底避免“自定义+原生”双震。
+- **纯方法替代项：** 开发者选项风险警告拦截 `DeveloperSettingsController#updateDeveloperNotification` 并主动调用 `mNotificationManager.cancel(2147483646)` 清理已有通知；电量百分比追加 `%` 在 `FlymeBatteryMeterView#initBattery` 后覆写 `mBatteryFormatString = "%d%%"` 替代传统资源 Hook；自定义运营商文案在 `CarrierTextManager$CarrierTextCallbackInfo` 全部构造器替换 `args[0]`。
+
+## 规范源码锚点
+
+- `app/src/main/java/io/github/flymehelper/xposed/hooks/SystemUiHook.kt` (`SystemUiHook`)
+- `app/src/main/java/io/github/flymehelper/ui/screens/SystemUiScreen.kt` (`SystemUiScreen`)

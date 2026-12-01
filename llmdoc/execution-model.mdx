@@ -1,0 +1,66 @@
+---
+description: "FlymeHelper libxposed API 101/102 模块生命周期、onPackageReady isFirstPackage 去重、autoHotReload 跨世代 Bundle 状态传递与 unhook 重建、无资源 Hook 纯方法替代约束、RemotePreferences 实时同步与 localFallbackPrefs 本地降级、PrefsStore 重组、scope.list 三处作用域同步契约及 PrefsKeys 历史键名陷阱。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/resources/META-INF/xposed/module.prop
+    - app/src/main/resources/META-INF/xposed/java_init.list
+    - app/src/main/resources/META-INF/xposed/scope.list
+    - app/src/main/java/io/github/flymehelper/xposed/FlymeHelperModule.kt
+    - app/src/main/java/io/github/flymehelper/xposed/HookContext.kt
+    - app/src/main/java/io/github/flymehelper/FlymeHelperApp.kt
+    - app/src/main/java/io/github/flymehelper/config/PrefsKeys.kt
+    - app/src/main/java/io/github/flymehelper/ui/PrefsState.kt
+relations:
+  related:
+    - build/toolchain-and-packaging.mdx
+    - dexkit/obfuscation-cache.mdx
+    - control-ui/privilege-and-entry.mdx
+---
+
+# 执行模型、热重载与配置同步契约
+
+## 范围与所有权边界
+
+本文档定义 FlymeHelper 跨所有功能模块的运行期底座：libxposed API 101/102 模块入口生命周期、API 102 跨世代热重载契约、Hook 异常隔离、`RemotePreferences` 跨进程同步与本地降级，以及模块作用域与配置键的全局约束。各业务宿主包的具体 Hook 实现、构建打包规则及 UI 权限分级分属对应 Topic 文档。
+
+## 模块生命周期与 API 102 热重载流
+
+1. **框架元数据声明：** `module.prop` 声明 `minApiVersion=101`、`targetApiVersion=102`、`staticScope=false`、`autoHotReload=true`，`java_init.list` 指向 `FlymeHelperModule`（R8 打包时重写同步，见 `build/toolchain-and-packaging.mdx`）。
+2. **首包去重派发：** `onModuleLoaded` 仅记录进程与 `isSystemServer` 状态；`onPackageReady` 第一行强制检查 `if (!param.isFirstPackage) return`，随后记录 `lastPackageName` 并调用 `dispatchHooks` 按 `FeatureHook.targetPackages` 派发。此守卫防止共享 UID 进程加载后续包时重复挂载 Hook。
+3. **API 102 跨世代热重载流：**
+   - **保存阶段（`onHotReloading`）：** 旧世代模块仅向 `Bundle` 写入类加载器无关的基本类型（`pkg: String`、`sys: Boolean`）并返回 `true`。**严禁向 `savedInstanceState` 放入任何模块自定义类实例**，因为新世代由独立 `ClassLoader` 加载，跨世代强转或反序列化会失败。
+   - **重建阶段（`onHotReloaded`）：** 新世代必须先遍历 `param.oldHookHandles.forEach { it.unhook() }` 彻底卸除旧 Hook，防止新旧拦截器叠加；随后仅当 `!pkg.isNullOrEmpty() && !isSys` 时，通过反射 `android.app.ActivityThread#currentApplication()` 恢复宿主 `ClassLoader` 与 `ApplicationInfo` 重新调用 `dispatchHooks`。若宿主尚未形成有效 `Application` 实例，仅记录 WARN 并跳过，不抛出异常阻断宿主。
+
+## 核心架构决策与不变量
+
+- **无资源 Hook 纯方法替代约束：** libxposed API 100+ 已移除传统资源替换能力，全仓库禁止引入任何资源 Hook 方案。所有系统文本、格式与视觉改造必须通过方法/构造器拦截及运行时字段反射完成（典型如状态栏电量格式与运营商文案）。
+- **两层异常隔离：** `dispatchHooks` 对每个 `FeatureHook.onHook(ctx)` 使用 `runCatching` 隔离，单个子系统初始化失败不影响同进程其他 Hook；`HookContext.hook()` 默认启用 `XposedInterface.ExceptionMode.PROTECTIVE`，防止拦截器内部异常传播导致 SystemUI 或桌面崩溃循环。
+- **动态开关实时读取：** Hook 回调在每次触发时通过 `HookContext` 即时读取 `prefs`，修改设置后对无缓存路径可立即生效；仅初始化阶段依赖布局或进程启动状态的特性（如桌面网格、隐藏应用游标）需重启目标进程或热重载。
+
+## 跨进程配置同步与本地降级边界
+
+- **目标进程侧只读安全降级：** `dispatchHooks` 通过 `getRemotePreferences(PrefsKeys.PREF_GROUP)` 获取远程只读配置。当 `prefs == null` 或远程读取抛异常时，`HookContext` 的 `getBoolean`/`getString`/`getStringSet` 静默返回安全默认值（所有功能默认关闭），绝不中断宿主执行。
+- **App 控制端双源切换与无回写语义：** `FlymeHelperApp` 实现 `XposedServiceHelper.OnServiceListener`，以 `StateFlow<XposedService?>` 暴露绑定状态。`getActivePreferences()` 在服务已绑定时优先返回 `service.getRemotePreferences(PREF_GROUP)`，未绑定或读取失败时降级至本地 `MODE_PRIVATE` `SharedPreferences`（`localFallbackPrefs`）。**关键边界：`localFallbackPrefs` 与 `RemotePreferences` 之间不存在自动迁移或回写**——未激活时在 UI 修改的开关仅存于本地文件，模块激活并绑定服务后 UI 会切换读取远程配置，不会自动同步此前本地改动。
+- **Compose 重组与集合安全：** `PrefsStore`（`rememberPrefsStore`）通过 `OnSharedPreferenceChangeListener` 与写后主动递增 `revision` 驱动 Compose 重组，且 `getStringSet`/`putStringSet` 均执行 `.toSet()` 防御性拷贝，避免 `SharedPreferences` 返回可变集合实例导致状态不同步或写回丢失。
+
+## 跨模块同步契约与配置键红线
+
+- **三处推荐作用域强同步：** 增删任何目标宿主包时，必须同步更新以下三处并保持包名集合一致，否则 LSPosed 默认勾选、首页缺失作用域检测与运行期派发会出现割裂：
+  1. `app/src/main/resources/META-INF/xposed/scope.list`
+  2. `PrefsKeys.RECOMMENDED_SCOPES`
+  3. 全部 `FeatureHook.targetPackages` 并集（`FlymeHelperModule.hooks` 注册表）
+- **历史配置键名反转陷阱：** 为兼容存量配置，`PrefsKeys` 中部分键的字面名称与实际布尔语义相反，**严禁仅凭字面重命名或反转判断逻辑**：
+  - `CLOCK_SHOW_WEEK` = `"hide_status_bar_time_week_icon"`（`true` 表示**显示**星期）
+  - `CLOCK_SHOW_CHINESE_PERIOD` = `"hide_status_bar_time_chinese_icon"`（`true` 表示**显示**中文时段）
+  - `CLOCK_USE_ENGLISH` = `"hide_status_bar_time_eng_icon"`（`true` 表示**启用**英文格式）
+  - `ENABLE_NATIVE_INSTALLER` = `"enableCTS"`（`true` 表示启用原生安装界面）
+
+## 规范源码锚点
+
+- `app/src/main/resources/META-INF/xposed/module.prop` / `java_init.list` / `scope.list`
+- `app/src/main/java/io/github/flymehelper/xposed/FlymeHelperModule.kt` (`FlymeHelperModule`)
+- `app/src/main/java/io/github/flymehelper/xposed/HookContext.kt` (`FeatureHook`, `HookContext`)
+- `app/src/main/java/io/github/flymehelper/FlymeHelperApp.kt` (`FlymeHelperApp`)
+- `app/src/main/java/io/github/flymehelper/config/PrefsKeys.kt` (`PrefsKeys`)
+- `app/src/main/java/io/github/flymehelper/ui/PrefsState.kt` (`PrefsStore`, `rememberPrefsStore`)

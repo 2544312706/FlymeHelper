@@ -1,0 +1,38 @@
+---
+description: "Flyme 应用安装器 (com.android.packageinstaller) 切换 Android 原生安装界面的安全边界：InstallStart#onCreate 配合 ThreadLocal 限定 PermissionUtils#isCtsRunning 作用域防止破坏卸载提示、Flyme 12.7 jarjar 路径 openidsdk 直连优先与 DexKit persist.sys.cts_state 兜底缓存，以及不做签名或降级校验的职责红线。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/java/io/github/flymehelper/xposed/hooks/PackageInstallerHook.kt
+relations:
+  requires:
+    - execution-model.mdx
+    - dexkit/obfuscation-cache.mdx
+---
+
+# 原生应用安装器切换与作用域保护
+
+## 范围与职责红线
+
+本文档约束 `com.android.packageinstaller` 的原生安装界面切换机制。
+
+- **明确排除核心校验职责：** 本模块仅负责在安装启动阶段将 Flyme 定制安装页切换回 Android 原生安装界面；**严禁在此 Hook 中介入 APK 签名校验、降级安装或系统核心验证逻辑**，此类系统级破解由独立核心破解模块负责。
+
+## `ThreadLocal` 严格作用域不变量（防破坏卸载提示）
+
+Flyme 安装器通过检查 `PermissionUtils#isCtsRunning()` 决定是否走原生 CTS 流程。
+
+- **禁止全局恒定返回 `true`：** `isCtsRunning()` 同时被安装器内多处流程调用，若全局直接返回 `true`，会波及应用卸载弹窗与系统安全提示，破坏正常卸载交互。
+- **瞬时线程局部框定：** 必须在 `com.android.packageinstaller.InstallStart#onCreate(Bundle)` 拦截器内通过 `ThreadLocal<Boolean>`（`inInstallStart`）的 `try / finally` 守卫实现瞬时生效：仅在开启 `ENABLE_NATIVE_INSTALLER`（底层历史键名 `"enableCTS"`）且当前线程处于 `InstallStart#onCreate` 执行区间时，`isCtsRunning()` 才返回 `true`，退出 `onCreate` 时无论是否抛异常均立刻复位为 `false`。
+
+## 双阶段目标方法定位策略
+
+为兼顾启动速度与跨 ROM 小版本稳定性，`PackageInstallerHook` 采用两级解析策略定位 `isCtsRunning`：
+
+1. **Flyme 12.7 jarjar 路径直连优先：** 优先反射查找已知 jarjar 重定位类 `com.meizu.flyme.openidsdk.com.meizu.safe.security.utils.PermissionUtils#isCtsRunning`，命中时完全跳过 DexKit 初始化与扫描开销。
+2. **DexKit 特征兜底：** 若后续系统升级改变了 jarjar 前缀导致直连找不到类或方法，自动回退调用 `DexKitHelper.resolveWithCache(ctx, "packageinstaller_v1")`，按 `public static boolean ()` 且引用字符串 `"persist.sys.cts_state"` 定位目标方法并落盘缓存。
+3. **静默降级：** 两阶段均未定位到方法时仅记录 `logW`，不抛异常且不影响宿主原安装流程。
+
+## 规范源码锚点
+
+- `app/src/main/java/io/github/flymehelper/xposed/hooks/PackageInstallerHook.kt` (`PackageInstallerHook`, `inInstallStart`, `findIsCtsRunningWithDexKit`)

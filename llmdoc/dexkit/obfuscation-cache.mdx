@@ -1,0 +1,46 @@
+---
+description: "DexKit 2.3 抗混淆查找与指纹缓存架构：libdexkit.so 双路径加载（System.loadLibrary 兜底 moduleApplicationInfo.nativeLibraryDir）、目标进程 code_cache/flyme_helper_dexkit/ 落盘权限模型、VERSION_CODE+APK大小+mtime 指纹失效与空结果防毒化、cacheName 版本演进及 encodeMethod/decodeMethod 一维数组与构造器编解码边界。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/java/io/github/flymehelper/xposed/dexkit/DexKitHelper.kt
+relations:
+  requires:
+    - execution-model.mdx
+  related:
+    - build/toolchain-and-packaging.mdx
+    - system-services/package-installer.mdx
+    - system-services/system-update.mdx
+    - adblock/ad-purification.mdx
+---
+
+# DexKit 2.3 抗混淆解析与指纹缓存架构
+
+## 范围与所有权边界
+
+`DexKitHelper` 是全仓库唯一的离线 DEX 字节码查找与描述符缓存设施，服务于存在混淆或 jarjar 路径漂移的宿主包（应用安装器兜底、系统更新、浏览器、天气、主题中心）。它只负责原生库加载、缓存读写与方法描述符编解码，不感知具体业务 Hook 策略。
+
+## 原生库双路径加载流
+
+在 Xposed 目标宿主进程中，模块代码通过独立类加载器执行，宿主默认的 native library 搜索路径往往不包含模块 APK 的原生库目录。`ensureNativeLoaded` 使用 `@Volatile` + `synchronized(this)` 双检锁保证单进程只初始化一次，并按以下降级顺序加载 `libdexkit.so`：
+
+1. **标准路径优先：** 尝试 `System.loadLibrary("dexkit")`。
+2. **模块路径兜底：** 标准加载失败时，读取 `ctx.module.moduleApplicationInfo.nativeLibraryDir`，定位 `libdexkit.so` 后执行绝对路径 `System.load`。
+3. **失败降级：** 两条路径均失败时记录 `logE` 并返回 `false`，`resolveWithCache` 直接返回空 `Map`，调用方跳过对应混淆 Hook 而不导致宿主崩溃。
+
+## 缓存落盘权限模型与指纹失效不变量
+
+- **目标进程自有目录落盘：** 缓存路径固定为 `${appInfo.dataDir}/code_cache/flyme_helper_dexkit/${cacheName}.json`。选择目标 App 自身的 `code_cache` 目录而非模块数据目录，是为了直接复用宿主进程的文件读写权限，避免跨应用目录权限隔离与 SELinux 策略拒绝。若目标进程 `dataDir` 不可用或写盘失败，仅记录 `logW` 降级，不阻断本次已扫描出的内存结果继续挂载 Hook。
+- **三元组指纹自动失效：** 缓存文件根字段 `_fp` 编码为 `"${BuildConfig.VERSION_CODE}:${apkFile.length()}:${apkFile.lastModified()}"`。无论是模块自身升级（`VERSION_CODE` 变更）还是宿主闭源 App 升级（APK 体积或修改时间变更），任一项不匹配即判定缓存失效并触发一次 `DexKitBridge.create(apkPath)` 重扫。
+- **空结果防毒化不变量：** 仅当 `result.isNotEmpty()` 时才执行写盘。若某次扫描因宿主环境异常或签名失效返回空结果，绝不覆盖磁盘缓存，避免用空映射“毒化”后续启动。
+- **`cacheName` 版本演进约定：** 开发调试期如果在**不递增 `BuildConfig.VERSION_CODE`** 的前提下修改了某个 Hook 的 DexKit 匹配特征或键值集合，必须显式递增对应 `cacheName` 后缀（如 `browser_ad_v2`），否则旧缓存会因 `_fp` 未变持续命中并屏蔽新规则。
+
+## 方法描述符编解码契约与类型边界
+
+- **序列化格式：** `encodeMethod(MethodData)` 将查找结果编码为 `"className|methodName|paramType1,paramType2"`（无参方法第三段为空字符串），存入 JSON 的 `data` 对象；`decodeMethod` 按 `|` 分割（`limit = 3`），加载声明类与参数类型后调用 `HookContext.findMethodInHierarchy` 沿类继承链解析 `java.lang.reflect.Method`。
+- **类型解析边界：** `loadType` 显式支持 8 种 Java 基本类型、`void`、普通引用类型及**一维数组**（`boolean[]` → `[Z`、`Foo[]` → `[LFoo;`）。
+- **明确不支持的签名：** `decodeMethod` / `loadType` **不支持多维数组（如 `String[][]`）与构造器（`<init>`）**。调用方在使用 `DexKitHelper` 持久化查找结果时，若目标为构造器或多维数组参数方法，必须只缓存类名再手写反射定位，或先扩展 `loadType` 与解码协议。
+
+## 规范源码锚点
+
+- `app/src/main/java/io/github/flymehelper/xposed/dexkit/DexKitHelper.kt` (`DexKitHelper`, `ensureNativeLoaded`, `resolveWithCache`, `encodeMethod`, `decodeMethod`, `loadType`)

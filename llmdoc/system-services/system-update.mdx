@@ -1,0 +1,43 @@
+---
+description: "Flyme 系统更新 (com.meizu.flyme.update) OTA 拦截与固件地址捕获机制：在 DexKit mzupdate_v1 定位的中央 JSON 响应解析器 (a4.c#i) 中先捕获 upgradeFirmware/currentFimware 再置空 upgradeFirmware 避免检查更新加载圈死循环、清缓存 UpdateFirmware 消设置红点、拦截通知与 AutoUpdateConfirmActivity 夜间自动更新，以及保留手动本地刷机的安全红线。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/java/io/github/flymehelper/xposed/hooks/SystemUpdateHook.kt
+relations:
+  requires:
+    - execution-model.mdx
+    - dexkit/obfuscation-cache.mdx
+---
+
+# 系统更新 OTA 拦截、抓包捕获与本地刷机边界
+
+## 范围与手动本地刷机红线
+
+本文档约束 `com.meizu.flyme.update` 的 OTA 拦截与固件下载地址捕获机制。
+
+- **绝不拦截手动本地刷机：** 本模块刻意不 Hook 手动选择本地 `update.zip` 的校验与安装弹窗（如 `SystemUpdateDialog`）。即使开启「拦截系统更新检测」，用户主动触发的本地固件升级或降级通道必须保持完整可用。
+
+## 防加载圈死循环的核心不变量
+
+- **禁止阻断网络请求或令回调报错：** 直接拦截更新检查网络请求、抛出异常或将响应解析器返回值置 `null`，会导致 Flyme「系统更新」页面停留在无限转圈状态无法结束。
+- **在中央 JSON 响应解析器仅置空 `upgradeFirmware`：** 通过 DexKit 缓存 `mzupdate_v1` 定位中央响应解析器（声明类含 `"fw_upgrade_check"`、`"fw_upgrade_switch_check"`，参数为 `com.alibaba.fastjson.JSONObject` 的 `public static` 方法，对应混淆 `a4.c#i`）。拦截器先执行 `chain.proceed()` 得到完整解析结果对象，当 `BLOCK_SYSTEM_UPDATE` 开启时**仅将结果对象的 `upgradeFirmware` 字段置 `null` 并正常返回该对象**，使客户端平滑进入“已是最新版本”分支而不转圈卡死。
+
+## 同切点顺序捕获 OTA 下载地址
+
+「捕获 OTA 更新包下载地址」（`CAPTURE_UPDATE_URL`）与「拦截系统更新检测」（`BLOCK_SYSTEM_UPDATE`）共享上述中央响应解析器切点，但存在严格执行顺序不变量：
+
+1. **必须先捕获、后置空：** 在修改 `upgradeFirmware` 之前读取 `upgradeFirmware` 与 `currentFimware`（**注意原厂模型字段拼写缺失 `r`，为 `currentFimware` 而非 `currentFirmware`**）。
+2. 通过反射调用 `getSystemVersion`、`getUpdateUrl`、`getFileSize`、`getReleaseDate`、`getDigest`，仅当 `url` 非空时向 Xposed 日志输出 `[UpgradeOTA]` / `[CurrentOTA]` 记录；随后再按开关决定是否置空 `upgradeFirmware`，确保“同时抓包并阻止弹窗升级”互不冲突。
+
+## 全链路提示与夜间自动更新清理
+
+为消除历史缓存与后台触发的升级打扰，`SystemUpdateHook` 在响应解析器之外补充三个切点：
+
+- **消除系统设置小红点：** DexKit 定位本地缓存 `UpdateFirmware` 的无参 getter（声明类含 `"key_check_new_upgrade_firmware_cache"`、`"key_check_current_firmware_cache"`），在拦截开启时返回 `null`。
+- **屏蔽更新通知：** DexKit 定位 `NotificationBuilder` 中 `(int, NotificationBuilder$Builder) -> boolean` 通知方法，开启时直接返回 `false`。
+- **阻断夜间自动更新倒计时：** Hook `AutoUpdateConfirmActivity#onCreate(Bundle)`，开启时调用 `finish()` 立即关闭确认页，防止静默倒计时触发重启升级。
+
+## 规范源码锚点
+
+- `app/src/main/java/io/github/flymehelper/xposed/hooks/SystemUpdateHook.kt` (`SystemUpdateHook`, `logFirmwareInfo`)

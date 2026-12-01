@@ -1,0 +1,57 @@
+---
+description: "FlymeHelper 控制面板权限分级与入口可见性契约：核心 Xposed 功能与 API 102 hotReloadModule/requestScope 全程免 Root、可选 Root 能力隔离于 RootShell（组件重启、FLAG_SYSTEM 系统应用冻结 pm disable-user 二次确认、icon_blacklist 附带 rotate/headset 覆写副作用）、AndroidManifest LauncherAlias 解耦隐藏桌面图标保留 LSPosed 设置入口及 QUERY_ALL_PACKAGES 用途。"
+kind: architecture
+code:
+  paths:
+    - app/src/main/AndroidManifest.xml
+    - app/src/main/java/io/github/flymehelper/ui/MainActivity.kt
+    - app/src/main/java/io/github/flymehelper/ui/screens/HomeScreen.kt
+    - app/src/main/java/io/github/flymehelper/ui/screens/ToolsScreen.kt
+    - app/src/main/java/io/github/flymehelper/util/RootShell.kt
+relations:
+  requires:
+    - execution-model.mdx
+  related:
+    - systemui/customization-hooks.mdx
+    - launcher/flyme-launcher-hooks.mdx
+---
+
+# 控制面板权限分级、Root 隔离与入口可见性契约
+
+## 范围与权限分级模型
+
+FlymeHelper 采用**核心纯 Xposed 免 Root + 可选 Root 增强隔离**的两级权限架构：
+
+- **免 Root 核心层：** 全部业务 Hook、`RemotePreferences` 实时配置同步、首页作用域差集检测与 `service.requestScope` 一键申请，以及严格门控于 `service.apiVersion >= XposedService.API_102` 的 `service.runningTargets` 查询与 `service.hotReloadModule` 热重载，均完全不依赖 Root。`MainActivity` 通过收集 `FlymeHelperApp.xposedService` 自动在远程配置与本地降级间切换（无自动回写边界见 `execution-model.mdx`）。
+- **可选 Root 隔离层：** 全部 `su -c` 命令统一收口在 `RootShell`（执行于 `Dispatchers.IO`，捕获异常并以 `ShellResult(exitCode, stdout, stderr)` 返回），无 Root 权限时 UI 仅展示降级状态或失败提示，绝不崩溃或阻断核心配置能力。
+
+## 桌面入口隐藏与 LSPosed 设置保留契约
+
+为支持“隐藏桌面图标但保留 LSPosed 管理器内点击打开模块设置”，`AndroidManifest.xml` 与 `ToolsScreen` 构成显式组件解耦契约：
+
+1. `MainActivity` 本身**不声明 `CATEGORY_LAUNCHER`**，仅声明传统 `de.robv.android.xposed.category.MODULE_SETTINGS` 与现代 `io.github.libxposed.category.MODULE_SETTINGS` 两个 intent-filter。
+2. 桌面入口独立挂载在 `<activity-alias android:name=".ui.LauncherAlias" android:targetActivity=".ui.MainActivity">`。
+3. `ToolsScreen` 切换可见性时仅对 `LauncherAlias` 调用 `PackageManager.setComponentEnabledSetting(..., PackageManager.DONT_KILL_APP)`，不禁用 `MainActivity`，确保 LSPosed 入口永不丢失。
+4. **硬编码类名强耦合红线：** `ToolsScreen` 使用硬编码字符串 `"io.github.flymehelper.ui.LauncherAlias"` 构造 `ComponentName`。修改包名、应用结构或别名名称时必须同步修改 `AndroidManifest.xml` 与 `ToolsScreen.kt`，否则隐藏图标功能会运行时抛异常或失效。
+
+## Root 操作安全边界与隐含副作用
+
+- **系统应用冻结安全边界：** `ToolsScreen` 中的冻结管理页仅通过 `MATCH_DISABLED_COMPONENTS` 枚举携带 `ApplicationInfo.FLAG_SYSTEM` 的系统应用；执行 `RootShell.setPackageEnabled`（`pm disable-user --user 0 <pkg>` / `pm enable <pkg>`）前**强制经由 `AlertDialog` 二次确认**，防止误点冻结核心系统服务导致设备异常。
+- **`syncIconBlacklist` 隐含覆写副作用红线：** `RootShell.syncIconBlacklist` 向系统写入 `settings put secure icon_blacklist <value>` 时，代码会**无条件前置加入 `rotate,headset` 并整串覆写整个 `icon_blacklist` 键值**（而非增量合并系统现有值）。修改 SystemUI 图标黑名单联动逻辑时，必须明确评估是否会覆盖用户原有自定义黑名单项或非预期隐藏旋转/耳机图标。
+- **其余 Root 命令约束：** `restartSystemUI`（`pkill -f com.android.systemui || killall com.android.systemui`）、`restartLauncher`（`am force-stop com.meizu.flyme.launcher`）与 `syncClockSeconds`（`settings put secure clock_seconds 0|1`）均为尽力而为的辅助刷新手段；`forceStopPackage` 当前在源码中尚未被 UI 调用。
+
+## `QUERY_ALL_PACKAGES` 权限双用途契约
+
+`AndroidManifest.xml` 声明的 `QUERY_ALL_PACKAGES` 同时支撑两处核心交互：
+1. `SystemAndLauncherScreen` 枚举全部 `CATEGORY_LAUNCHER` 应用供桌面隐藏列表勾选；
+2. `ToolsScreen` 枚举含已禁用组件在内的全部 `FLAG_SYSTEM` 系统应用供冻结管理。
+
+移除或缩窄该权限会导致两处应用选择器列表不完整。
+
+## 规范源码锚点
+
+- `app/src/main/AndroidManifest.xml` (`.ui.MainActivity`, `.ui.LauncherAlias`, `QUERY_ALL_PACKAGES`)
+- `app/src/main/java/io/github/flymehelper/ui/MainActivity.kt` (`MainActivity`, `FlymeHelperRoot`)
+- `app/src/main/java/io/github/flymehelper/ui/screens/HomeScreen.kt` (`HomeScreen`)
+- `app/src/main/java/io/github/flymehelper/ui/screens/ToolsScreen.kt` (`ToolsScreen`)
+- `app/src/main/java/io/github/flymehelper/util/RootShell.kt` (`RootShell`, `syncIconBlacklist`, `setPackageEnabled`)
