@@ -1,45 +1,45 @@
 {
   "schema": "llmdoc.meta/v3",
   "baseline": {
-    "revision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-    "verifiedAt": "2026-12-01T11:47:50.674Z"
+    "revision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+    "verifiedAt": "2026-12-02T09:36:21.983Z"
   },
   "documents": {
     "adblock/ad-purification.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "build/toolchain-and-packaging.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "control-ui/privilege-and-entry.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "dexkit/obfuscation-cache.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "execution-model.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "launcher/flyme-launcher-hooks.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "system-services/package-installer.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "system-services/system-update.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     },
     "systemui/customization-hooks.mdx": {
-      "validatedRevision": "6df9f8094643c3ad054fed3650a8811fbebdf3e2",
-      "verifiedAt": "2026-12-01T11:47:50.674Z"
+      "validatedRevision": "fab35d78e5b5295c8f5ee9a6db53097741820585",
+      "verifiedAt": "2026-12-02T09:36:21.983Z"
     }
   },
   "convergence": {
