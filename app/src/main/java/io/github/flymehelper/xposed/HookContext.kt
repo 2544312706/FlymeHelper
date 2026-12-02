@@ -9,6 +9,7 @@ import java.lang.reflect.Constructor
 import java.lang.reflect.Executable
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 interface FeatureHook {
@@ -159,7 +160,39 @@ class HookContext(
     companion object {
         const val TAG = "FlymeHelper"
 
+        private val MISSING = Any()
+        private val fieldCache = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, Any>>()
+        private val noArgMethodCache = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, Any>>()
+        private val methodCache = ConcurrentHashMap<MethodKey, Any>()
+
+        private data class MethodKey(
+            val clazz: Class<*>,
+            val name: String,
+            val paramTypes: List<Class<*>>,
+        )
+
         fun findMethodInHierarchy(
+            clazz: Class<*>,
+            name: String,
+            vararg paramTypes: Class<*>,
+        ): Method? {
+            if (paramTypes.isEmpty()) {
+                val cached = noArgMethodCache[clazz]?.get(name)
+                if (cached != null) return cached as? Method
+                val found = lookupMethodInHierarchy(clazz, name)
+                noArgMethodCache.computeIfAbsent(clazz) { ConcurrentHashMap() }
+                    .putIfAbsent(name, found ?: MISSING)
+                return found
+            }
+            val key = MethodKey(clazz, name, paramTypes.toList())
+            val cached = methodCache[key]
+            if (cached != null) return cached as? Method
+            val found = lookupMethodInHierarchy(clazz, name, *paramTypes)
+            methodCache.putIfAbsent(key, found ?: MISSING)
+            return found
+        }
+
+        private fun lookupMethodInHierarchy(
             clazz: Class<*>,
             name: String,
             vararg paramTypes: Class<*>,
@@ -167,7 +200,7 @@ class HookContext(
             var cur: Class<*>? = clazz
             while (cur != null) {
                 try {
-                    return cur.getDeclaredMethod(name, *paramTypes)
+                    return cur.getDeclaredMethod(name, *paramTypes).apply { isAccessible = true }
                 } catch (_: NoSuchMethodException) {
                     cur = cur.superclass
                 }
@@ -176,15 +209,21 @@ class HookContext(
         }
 
         fun findFieldInHierarchy(clazz: Class<*>, name: String): Field? {
+            val cached = fieldCache[clazz]?.get(name)
+            if (cached != null) return cached as? Field
             var cur: Class<*>? = clazz
+            var found: Field? = null
             while (cur != null) {
                 try {
-                    return cur.getDeclaredField(name).apply { isAccessible = true }
+                    found = cur.getDeclaredField(name).apply { isAccessible = true }
+                    break
                 } catch (_: NoSuchFieldException) {
                     cur = cur.superclass
                 }
             }
-            return null
+            fieldCache.computeIfAbsent(clazz) { ConcurrentHashMap() }
+                .putIfAbsent(name, found ?: MISSING)
+            return found
         }
 
         @Suppress("UNCHECKED_CAST")
@@ -199,6 +238,17 @@ class HookContext(
         }.getOrDefault(false)
 
         fun callMethod(obj: Any, methodName: String, vararg args: Any?): Any? = runCatching {
+            if (args.isEmpty()) {
+                val target = findMethodInHierarchy(obj.javaClass, methodName) ?: return null
+                return target.invoke(obj)
+            }
+            if (args.all { it != null }) {
+                val exactTypes = Array<Class<*>>(args.size) { i -> args[i]!!.javaClass }
+                val exact = findMethodInHierarchy(obj.javaClass, methodName, *exactTypes)
+                if (exact != null) {
+                    return exact.invoke(obj, *args)
+                }
+            }
             val methods = obj.javaClass.methods.filter {
                 it.name == methodName && it.parameterCount == args.size
             }.ifEmpty {

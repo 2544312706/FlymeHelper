@@ -122,12 +122,14 @@ class AdBlockHook : FeatureHook {
         }
 
         DexKitHelper.decodeMethod(map["newsAdObservable"], ctx.classLoader)?.let { m ->
+            val justMethodLazy = lazy(LazyThreadSafetyMode.PUBLICATION) {
+                ctx.findClassOrNull("io.reactivex.Observable")?.let {
+                    HookContext.findMethodInHierarchy(it, "just", Any::class.java)
+                }
+            }
             ctx.hook(m) { chain ->
                 if (check()) {
-                    val obsClass = ctx.findClassOrNull("io.reactivex.Observable")
-                    val justMethod = obsClass?.let {
-                        HookContext.findMethodInHierarchy(it, "just", Any::class.java)
-                    }
+                    val justMethod = justMethodLazy.value
                     if (justMethod != null) {
                         return@hook justMethod.invoke(null, Collections.emptyList<Any>())
                     }

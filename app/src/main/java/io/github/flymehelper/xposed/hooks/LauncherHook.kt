@@ -15,6 +15,9 @@ class LauncherHook : FeatureHook {
     override val name = "FlymeLauncher"
     override val targetPackages = setOf("com.meizu.flyme.launcher")
 
+    @Volatile
+    private var appliedHighRowGrid = false
+
     override fun onHook(ctx: HookContext) {
         hookHideIconLabel(ctx)
         hookGridOverride(ctx)
@@ -63,13 +66,18 @@ class LauncherHook : FeatureHook {
             DisplayMetrics::class.java,
         ) { chain ->
             val res = chain.proceed()
-            val grid = parseGrid(ctx.getString(PrefsKeys.LAUNCHER_GRID_OVERRIDE)) ?: return@hookMethod res
+            val grid = parseGrid(ctx.getString(PrefsKeys.LAUNCHER_GRID_OVERRIDE))
+            if (grid == null) {
+                appliedHighRowGrid = false
+                return@hookMethod res
+            }
             val (cols, rows) = grid
             val idp = chain.thisObject ?: return@hookMethod res
             HookContext.setField(idp, "numColumns", cols)
             HookContext.setField(idp, "numRows", rows)
             HookContext.setField(idp, "numAllAppsColumns", cols)
             HookContext.setField(idp, "numDatabaseAllAppsColumns", cols)
+            appliedHighRowGrid = rows > 6
             ctx.logI("Applied desktop grid override: ${cols}x${rows}")
             res
         }
@@ -80,6 +88,11 @@ class LauncherHook : FeatureHook {
             "getWorkspaceGridCellHeight",
         ) { chain ->
             val origHeight = chain.proceed() as? Int ?: return@hookMethod null
+            if (!appliedHighRowGrid) {
+                val rawGrid = ctx.getString(PrefsKeys.LAUNCHER_GRID_OVERRIDE)
+                val targetRows = if (rawGrid.isNotEmpty()) parseGrid(rawGrid)?.second ?: 0 else 0
+                if (targetRows <= 6) return@hookMethod origHeight
+            }
             val flymeDp = chain.thisObject ?: return@hookMethod origHeight
             val parentDp = HookContext.getField<Any>(flymeDp, "mParentDeviceProfile") ?: return@hookMethod origHeight
             val inv = HookContext.getField<Any>(parentDp, "inv") ?: return@hookMethod origHeight

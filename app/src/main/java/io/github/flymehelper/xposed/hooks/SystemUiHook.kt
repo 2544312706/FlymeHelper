@@ -12,8 +12,10 @@ import io.github.flymehelper.xposed.FeatureHook
 import io.github.flymehelper.xposed.HookContext
 import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 
 class SystemUiHook : FeatureHook {
@@ -22,6 +24,8 @@ class SystemUiHook : FeatureHook {
 
     private val hookedBackCallbackClasses = ConcurrentHashMap.newKeySet<String>()
     private val hookedNotifContainerClasses = ConcurrentHashMap.newKeySet<String>()
+    private val clockFormatState = ThreadLocal.withInitial { ClockFormatState() }
+    private val noOpRunnable = Runnable {}
 
     @Volatile
     private var statusBarNotifAreaRef: WeakReference<View>? = null
@@ -76,16 +80,22 @@ class SystemUiHook : FeatureHook {
                 "set",
                 statusBarIconClass,
             ) { chain ->
-                val icon = chain.getArg(0)
-                if (icon != null) {
-                    val desc = HookContext.getField<CharSequence>(icon, "contentDescription")?.toString().orEmpty()
-                    if (desc.isNotEmpty()) {
-                        val hide = (ctx.getBoolean(PrefsKeys.HIDE_ICON_USB_DEBUG) && desc.contains("USB", ignoreCase = true)) ||
-                            (ctx.getBoolean(PrefsKeys.HIDE_ICON_TRAFFIC_SAVER) && desc.contains("流量")) ||
-                            (ctx.getBoolean(PrefsKeys.HIDE_ICON_HOTSPOT) && desc.contains("热点")) ||
-                            (ctx.getBoolean(PrefsKeys.HIDE_ICON_VPN) && desc.contains("VPN", ignoreCase = true))
-                        if (hide) {
-                            HookContext.setField(icon, "visible", false)
+                val hideUsb = ctx.getBoolean(PrefsKeys.HIDE_ICON_USB_DEBUG)
+                val hideTraffic = ctx.getBoolean(PrefsKeys.HIDE_ICON_TRAFFIC_SAVER)
+                val hideHotspot = ctx.getBoolean(PrefsKeys.HIDE_ICON_HOTSPOT)
+                val hideVpn = ctx.getBoolean(PrefsKeys.HIDE_ICON_VPN)
+                if (hideUsb || hideTraffic || hideHotspot || hideVpn) {
+                    val icon = chain.getArg(0)
+                    if (icon != null) {
+                        val desc = HookContext.getField<CharSequence>(icon, "contentDescription")
+                        if (!desc.isNullOrEmpty()) {
+                            val hide = (hideUsb && desc.contains("USB", ignoreCase = true)) ||
+                                (hideTraffic && desc.contains("流量")) ||
+                                (hideHotspot && desc.contains("热点")) ||
+                                (hideVpn && desc.contains("VPN", ignoreCase = true))
+                            if (hide) {
+                                HookContext.setField(icon, "visible", false)
+                            }
                         }
                     }
                 }
@@ -189,11 +199,12 @@ class SystemUiHook : FeatureHook {
         }
 
         ctx.hookMethod(clockClass, "onAttachedToWindow") { chain ->
-            if (needsSecondTick()) {
+            val needSec = needsSecondTick()
+            if (needSec) {
                 HookContext.setField(chain.thisObject, "mShowSeconds", true)
             }
             val res = chain.proceed()
-            if (needsSecondTick()) {
+            if (needSec) {
                 HookContext.callMethod(chain.thisObject, "updateShowSeconds")
             }
             res
@@ -212,44 +223,91 @@ class SystemUiHook : FeatureHook {
                 return@hookMethod original
             }
 
-            val now = Date()
+            val state = clockFormatState.get()!!
+            val cal = state.syncNow(System.currentTimeMillis())
+            val locale = if (useEnglish) Locale.ENGLISH else Locale.SIMPLIFIED_CHINESE
+
             if (customFmt.isNotEmpty()) {
-                val locale = if (useEnglish) Locale.ENGLISH else Locale.SIMPLIFIED_CHINESE
                 return@hookMethod runCatching {
-                    SimpleDateFormat(customFmt, locale).format(now)
+                    state.format(customFmt, locale)
                 }.getOrDefault(original)
             }
 
             val view = chain.thisObject as? TextView ?: return@hookMethod original
             val is24 = DateFormat.is24HourFormat(view.context)
             val sysShowSeconds = HookContext.getField<Boolean>(chain.thisObject, "mShowSeconds") == true
-            val sb = StringBuilder(if (is24) "HH:mm" else "hh:mm")
-            if (showSec || sysShowSeconds) sb.append(":ss")
-            if (showWeek) sb.append(" EE")
-
-            val locale = if (useEnglish) Locale.ENGLISH else Locale.SIMPLIFIED_CHINESE
-            var formatted = SimpleDateFormat(sb.toString(), locale).format(now)
-            if (showChinese) {
-                formatted = "${resolveChinesePeriod(now)} $formatted"
+            val withSec = showSec || sysShowSeconds
+            val pattern = when {
+                is24 && withSec && showWeek -> "HH:mm:ss EE"
+                is24 && withSec -> "HH:mm:ss"
+                is24 && showWeek -> "HH:mm EE"
+                is24 -> "HH:mm"
+                withSec && showWeek -> "hh:mm:ss EE"
+                withSec -> "hh:mm:ss"
+                showWeek -> "hh:mm EE"
+                else -> "hh:mm"
             }
-            if (showAmPm) {
-                val amPm = SimpleDateFormat("a", Locale.ENGLISH).format(now)
-                formatted = "$amPm $formatted"
+
+            var formatted = state.format(pattern, locale)
+            if (showChinese || showAmPm) {
+                val hour = cal.get(Calendar.HOUR_OF_DAY)
+                if (showChinese) {
+                    formatted = "${resolveChinesePeriod(hour)} $formatted"
+                }
+                if (showAmPm) {
+                    val amPm = if (hour < 12) "AM" else "PM"
+                    formatted = "$amPm $formatted"
+                }
             }
             formatted
         }
     }
 
-    private fun resolveChinesePeriod(date: Date): String {
-        val hour = SimpleDateFormat("HH", Locale.CHINA).format(date).toIntOrNull() ?: 0
-        return when (hour) {
-            in 0..4 -> "深夜"
-            in 5..8 -> "清晨"
-            in 9..10 -> "上午"
-            in 11..12 -> "中午"
-            in 13..16 -> "下午"
-            in 17..18 -> "傍晚"
-            else -> "晚上"
+    private fun resolveChinesePeriod(hour: Int): String = when (hour) {
+        in 0..4 -> "深夜"
+        in 5..8 -> "清晨"
+        in 9..10 -> "上午"
+        in 11..12 -> "中午"
+        in 13..16 -> "下午"
+        in 17..18 -> "傍晚"
+        else -> "晚上"
+    }
+
+    private class ClockFormatState {
+        val date = Date()
+        val calendar: Calendar = Calendar.getInstance()
+        var timeZoneId: String = calendar.timeZone.id
+        var timeZoneOffset: Int = calendar.timeZone.getOffset(System.currentTimeMillis())
+        var lastPattern: String? = null
+        var lastLocale: Locale? = null
+        var lastFormat: SimpleDateFormat? = null
+
+        fun syncNow(nowMs: Long): Calendar {
+            date.time = nowMs
+            val tz = TimeZone.getDefault()
+            val offset = tz.getOffset(nowMs)
+            if (tz.id != timeZoneId || offset != timeZoneOffset) {
+                timeZoneId = tz.id
+                timeZoneOffset = offset
+                calendar.timeZone = tz
+                lastFormat?.timeZone = tz
+            }
+            calendar.timeInMillis = nowMs
+            return calendar
+        }
+
+        fun format(pattern: String, locale: Locale): String {
+            val cached = lastFormat
+            if (cached != null && pattern == lastPattern && locale == lastLocale) {
+                return cached.format(date)
+            }
+            val sdf = SimpleDateFormat(pattern, locale).apply {
+                timeZone = calendar.timeZone
+            }
+            lastPattern = pattern
+            lastLocale = locale
+            lastFormat = sdf
+            return sdf.format(date)
         }
     }
 
@@ -290,7 +348,7 @@ class SystemUiHook : FeatureHook {
         ctx.hookAllConstructors(chargeClass) { chain ->
             val res = chain.proceed()
             if (ctx.getBoolean(PrefsKeys.DISABLE_CHARGE_ANIMATION)) {
-                HookContext.setField(chain.thisObject, "mStartAnimation", Runnable {})
+                HookContext.setField(chain.thisObject, "mStartAnimation", noOpRunnable)
             }
             res
         }
