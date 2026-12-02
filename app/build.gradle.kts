@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.flymehelper"
         minSdk = 33
         targetSdk = 36
-        versionCode = 10003
-        versionName = "1.0.2-flyme12"
+        versionCode = 10004
+        versionName = "1.0.3-flyme12"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
